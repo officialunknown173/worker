@@ -1,0 +1,6 @@
+worker.env
+.env
+sessions/
+.git/
+docker-compose.yml
+README.md

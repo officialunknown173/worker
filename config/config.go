@@ -3,6 +3,7 @@ package config
 import (
 	"log"
 	"path/filepath"
+	"strings"
 
 	"github.com/joho/godotenv"
 	"github.com/kelseyhightower/envconfig"
@@ -39,6 +40,7 @@ func Load() {
 }
 
 func validate() {
+	C.MainServerURL = strings.TrimRight(strings.TrimSpace(C.MainServerURL), "/")
 	if C.StreamConcurrency <= 0 {
 		C.StreamConcurrency = 5
 	}

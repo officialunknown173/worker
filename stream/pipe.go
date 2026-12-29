@@ -133,70 +133,71 @@ func (p *StreamPipe) prefetch() {
 		}
 
 		batchSize := min(config.C.StreamConcurrency, totalBlocks-currentBlock)
-		blocks := make([][]byte, batchSize)
-
-		var wg sync.WaitGroup
-		var fetchErr error
-		var errMu sync.Mutex
+		type blockRes struct {
+			data []byte
+			err  error
+		}
+		results := make([]chan blockRes, batchSize)
 
 		for i := range batchSize {
-			wg.Add(1)
-			go func(idx int) {
-				defer wg.Done()
-
+			ch := make(chan blockRes, 1)
+			results[i] = ch
+			go func(idx int, out chan<- blockRes) {
 				blockNum := currentBlock + idx
 				blockOffset := offset + int64(idx)*p.blockSize
 
 				data, err := p.downloadBlockWithRetry(blockOffset)
 				if err != nil {
-					errMu.Lock()
-					if fetchErr == nil {
-						fetchErr = err
-					}
-					errMu.Unlock()
+					out <- blockRes{err: err}
 					return
 				}
 
 				dataLen := int64(len(data))
+				lt, rt := leftTrim, rightTrim
 				if totalBlocks == 1 {
-					if dataLen < rightTrim {
-						rightTrim = dataLen
+					if dataLen < rt {
+						rt = dataLen
 					}
-					if leftTrim > dataLen {
-						leftTrim = dataLen
+					if lt > rt {
+						lt = rt
 					}
-					data = data[leftTrim:rightTrim]
+					data = data[lt:rt]
 				} else if blockNum == 0 {
-					if leftTrim > dataLen {
-						leftTrim = dataLen
+					if lt > dataLen {
+						lt = dataLen
 					}
-					data = data[leftTrim:]
+					data = data[lt:]
 				} else if blockNum == totalBlocks-1 {
-					if dataLen > rightTrim {
-						data = data[:rightTrim]
+					if dataLen > rt {
+						data = data[:rt]
 					}
 				}
 
-				blocks[idx] = data
-			}(i)
+				out <- blockRes{data: data}
+			}(i, ch)
 		}
 
-		wg.Wait()
-
-		if fetchErr != nil {
-			if p.ctx.Err() == nil {
-				p.log.Error("block fetch failed", zap.Error(fetchErr))
-			}
-			return
-		}
-
-		for _, block := range blocks {
-			if block == nil {
-				p.log.Error("unexpected nil block, aborting")
-				return
-			}
+		// Forward each block in order as soon as it arrives (no waiting for whole batch)
+		for i := range batchSize {
 			select {
-			case p.blockQueue <- block:
+			case res := <-results[i]:
+				if res.err != nil {
+					if p.ctx.Err() == nil {
+						p.log.Error("block fetch failed", zap.Error(res.err))
+					}
+					p.cancel()
+					return
+				}
+				if res.data == nil {
+					p.log.Error("unexpected nil block, aborting")
+					p.cancel()
+					return
+				}
+				select {
+				case p.blockQueue <- res.data:
+				case <-p.ctx.Done():
+					return
+				}
 			case <-p.ctx.Done():
 				return
 			}

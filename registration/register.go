@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/apm1432/worker/config"
@@ -137,12 +138,16 @@ func heartbeat(workerURL string) error {
 // workerSelfURL reads WORKER_SELF_URL env var.
 // Koyeb deploy मध्ये हे automatically set असतं (APP_URL).
 func workerSelfURL() string {
-	if u := os.Getenv("WORKER_SELF_URL"); u != "" {
-		return u
+	if u := strings.TrimSpace(os.Getenv("WORKER_SELF_URL")); u != "" {
+		return strings.TrimRight(u, "/")
 	}
 	// Koyeb APP_URL fallback
-	if u := os.Getenv("APP_URL"); u != "" {
-		return u
+	if u := strings.TrimSpace(os.Getenv("APP_URL")); u != "" {
+		return strings.TrimRight(u, "/")
+	}
+	// Hugging Face Space SPACE_HOST fallback
+	if host := strings.TrimSpace(os.Getenv("SPACE_HOST")); host != "" {
+		return "https://" + strings.TrimRight(host, "/")
 	}
 	return ""
 }

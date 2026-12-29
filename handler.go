@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"sync"
 	"time"
@@ -34,6 +35,7 @@ func setupRoutes(r *gin.Engine, l *zap.Logger) {
 	r.GET("/", handleRoot)
 	r.GET("/ping", handlePing)
 	r.GET("/worker-stream/:workerToken", handleWorkerStream)
+	r.HEAD("/worker-stream/:workerToken", handleWorkerStream)
 }
 
 // GET / — browser ne worker URL directly open kela tar main server la redirect
@@ -220,7 +222,7 @@ func handleWorkerStream(c *gin.Context) {
 			http.Error(w, "failed to load photo: "+err.Error(), http.StatusInternalServerError)
 			return
 		}
-		c.Header("Content-Disposition", fmt.Sprintf("inline; filename=\"%s\"", verified.FileName))
+		setContentDisposition(c, verified.FileName)
 		c.Header("Content-Length", strconv.Itoa(len(data)))
 		setAntiDownloadHeaders(c)
 		if r.Method != "HEAD" {
@@ -234,35 +236,43 @@ func handleWorkerStream(c *gin.Context) {
 	var start, end int64
 	rangeHeader := r.Header.Get("Range")
 
-	if rangeHeader == "" {
-		// Should not reach here (blocked above), but guard anyway.
-		http.Error(w, "Range header required for streaming.", http.StatusBadRequest)
-		return
-	} else {
-		ranges, err := range_parser.Parse(verified.FileSize, rangeHeader)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		start = ranges[0].Start
-		end = ranges[0].End
-		c.Header("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, verified.FileSize))
-		log.Debug("range request", zap.Int64("start", start), zap.Int64("end", end))
-		w.WriteHeader(http.StatusPartialContent)
-	}
-
-	contentLength := end - start + 1
 	mimeType := verified.MimeType
 	if mimeType == "" {
 		mimeType = "application/octet-stream"
 	}
 
+	if rangeHeader == "" {
+		if r.Method == http.MethodHead {
+			c.Header("Content-Type", mimeType)
+			c.Header("Content-Length", strconv.FormatInt(verified.FileSize, 10))
+			setContentDisposition(c, verified.FileName)
+			setAntiDownloadHeaders(c)
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		// Should not reach here (blocked above), but guard anyway.
+		http.Error(w, "Range header required for streaming.", http.StatusBadRequest)
+		return
+	}
+
+	ranges, err := range_parser.Parse(verified.FileSize, rangeHeader)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	start = ranges[0].Start
+	end = ranges[0].End
+	contentLength := end - start + 1
+
+	c.Header("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, verified.FileSize))
 	c.Header("Content-Type", mimeType)
 	c.Header("Content-Length", strconv.FormatInt(contentLength, 10))
-	c.Header("Content-Disposition", fmt.Sprintf("inline; filename=\"%s\"", verified.FileName))
+	setContentDisposition(c, verified.FileName)
 	setAntiDownloadHeaders(c)
+	log.Debug("range request", zap.Int64("start", start), zap.Int64("end", end))
+	w.WriteHeader(http.StatusPartialContent)
 
-	if r.Method == "HEAD" {
+	if r.Method == http.MethodHead {
 		return
 	}
 
@@ -355,6 +365,27 @@ func downloadFromCDN(redirect *tg.UploadFileCDNRedirect) ([]byte, error) {
 	return data, nil
 }
 
+func setContentDisposition(c *gin.Context, fileName string) {
+	if fileName == "" {
+		fileName = "file"
+	}
+	ascii := make([]byte, 0, len(fileName))
+	for i := 0; i < len(fileName); i++ {
+		b := fileName[i]
+		if b >= 0x20 && b <= 0x7e && b != '"' && b != '\\' {
+			ascii = append(ascii, b)
+		} else {
+			ascii = append(ascii, '_')
+		}
+	}
+	fallback := string(ascii)
+	if fallback == "" {
+		fallback = "file"
+	}
+	encoded := url.PathEscape(fileName)
+	c.Header("Content-Disposition", fmt.Sprintf("inline; filename=\"%s\"; filename*=UTF-8''%s", fallback, encoded))
+}
+
 func setAntiDownloadHeaders(c *gin.Context) {
 	c.Header("Cache-Control", "no-store, no-cache, must-revalidate")
 	c.Header("Pragma", "no-cache")
@@ -380,7 +411,7 @@ func isClientDisconnect(err error) bool {
 		return false
 	}
 	s := err.Error()
-	for _, sub := range []string{"connection was aborted", "connection reset by peer", "broken pipe", "forcibly closed"} {
+	for _, sub := range []string{"connection was aborted", "connection reset by peer", "broken pipe", "forcibly closed", "context canceled"} {
 		if len(s) >= len(sub) {
 			for i := 0; i <= len(s)-len(sub); i++ {
 				if s[i:i+len(sub)] == sub {

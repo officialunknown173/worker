@@ -1,0 +1,5 @@
+worker.env
+.env
+sessions/
+worker
+*.log

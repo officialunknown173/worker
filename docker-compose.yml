@@ -1,0 +1,11 @@
+services:
+  tg-stream-worker:
+    build: .
+    container_name: tg-stream-worker
+    restart: unless-stopped
+    ports:
+      - "${PORT:-8080}:8080"
+    env_file:
+      - worker.env
+    volumes:
+      - ./sessions:/app/sessions
