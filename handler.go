@@ -28,7 +28,7 @@ import (
 	"go.uber.org/zap"
 )
 
-const workerVersion = "v4"
+const workerVersion = "v6"
 
 var log *zap.Logger
 
@@ -200,6 +200,9 @@ func handleDiag(c *gin.Context) {
 		"last_stream_error":    lastErr,
 		"last_stream_error_at": lastErrAt,
 		"last_stream_ok_at":    lastOKAt,
+		"stream_concurrency":   config.C.StreamConcurrency,
+		"stream_buffer_count":  config.C.StreamBufferCount,
+		"stream_block_size_kb": config.C.StreamBlockSizeKB,
 	}
 	if secretMatch {
 		resp["main_server_url"] = config.C.MainServerURL
@@ -479,7 +482,7 @@ func handleWorkerStream(c *gin.Context) {
 	}
 	defer pipe.Close()
 
-	firstBufSize := int64(64 * 1024)
+	firstBufSize := int64(256 * 1024)
 	if contentLength < firstBufSize {
 		firstBufSize = contentLength
 	}
@@ -512,7 +515,8 @@ func handleWorkerStream(c *gin.Context) {
 	}
 	remaining := contentLength - int64(firstN)
 	if remaining > 0 && firstErr == nil {
-		if _, err := io.CopyN(w, pipe, remaining); err != nil {
+		copyBuf := make([]byte, 256*1024)
+		if _, err := io.CopyBuffer(w, io.LimitReader(pipe, remaining), copyBuf); err != nil {
 			if !isClientDisconnect(err) {
 				log.Error("stream copy error", zap.Error(err))
 				recordWorkerError("stream", "stream interrupted: "+err.Error())
