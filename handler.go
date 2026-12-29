@@ -109,8 +109,22 @@ func handleRoot(c *gin.Context) {
 	http.Redirect(c.Writer, c.Request, config.C.MainServerURL, http.StatusFound)
 }
 
-// GET /ping — main server health check करतो हे endpoint
+// GET /ping — main server health check करतो हे endpoint.
+// Optional ?hold=6 (1..10s) gently keeps the connection open on the page for 6-7s
+// so keep-alive pings aren't instant hit-and-return bursts.
 func handlePing(c *gin.Context) {
+	if holdStr := strings.TrimSpace(c.Query("hold")); holdStr != "" {
+		if sec, err := strconv.Atoi(holdStr); err == nil && sec > 0 {
+			if sec > 10 {
+				sec = 10
+			}
+			select {
+			case <-time.After(time.Duration(sec) * time.Second):
+			case <-c.Request.Context().Done():
+				return
+			}
+		}
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"ok":          true,
 		"mode":        "worker",
