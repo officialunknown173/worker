@@ -36,6 +36,7 @@ func setupRoutes(r *gin.Engine, l *zap.Logger) {
 	r.GET("/ping", handlePing)
 	r.GET("/worker-stream/:workerToken", handleWorkerStream)
 	r.HEAD("/worker-stream/:workerToken", handleWorkerStream)
+	r.OPTIONS("/worker-stream/:workerToken", handleWorkerStreamOptions)
 }
 
 // GET / — browser ne worker URL directly open kela tar main server la redirect
@@ -62,13 +63,32 @@ func handlePing(c *gin.Context) {
 //   - cancel     : stream cancel करायचा function
 //   - userID     : user चा hex ID (main server ला query करायला)
 //   - streamKey  : या stream साठी issue केलेली unique key
+func setCORSHeaders(c *gin.Context) {
+	origin := c.GetHeader("Origin")
+	if origin != "" {
+		c.Header("Access-Control-Allow-Origin", origin)
+		c.Header("Vary", "Origin")
+	} else {
+		c.Header("Access-Control-Allow-Origin", "*")
+	}
+	c.Header("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
+	c.Header("Access-Control-Allow-Headers", "Range, Origin, Accept")
+	c.Header("Access-Control-Expose-Headers", "Content-Range, Content-Length, Accept-Ranges")
+}
+
+func handleWorkerStreamOptions(c *gin.Context) {
+	setCORSHeaders(c)
+	c.Status(http.StatusNoContent)
+}
+
 func startStreamHeartbeat(ctx context.Context, cancel context.CancelFunc, userID, streamKey string) {
 	go func() {
-		ticker := time.NewTicker(2 * time.Second) // 5s → 2s: faster detection
+		ticker := time.NewTicker(5 * time.Second)
 		defer ticker.Stop()
 
-		client := &http.Client{Timeout: 4 * time.Second}
+		client := &http.Client{Timeout: 8 * time.Second}
 		checkURL := config.C.MainServerURL + "/api/worker/stream-check"
+		consecutiveNetErrs := 0
 
 		for {
 			select {
@@ -77,14 +97,26 @@ func startStreamHeartbeat(ctx context.Context, cancel context.CancelFunc, userID
 
 			case <-ticker.C:
 				active, err := checkStreamActive(client, checkURL, userID, streamKey)
-				if err != nil || !active {
-					// 1 failure = turant kill (network blip nahi, streamKey invalid ahe)
-					log.Info("killing stream — heartbeat inactive",
+				if err != nil {
+					consecutiveNetErrs++
+					log.Warn("stream-check network/status error",
 						zap.String("user_id", userID),
-						zap.Bool("active", active),
+						zap.Int("consecutive_errs", consecutiveNetErrs),
 						zap.Error(err),
 					)
-					// deadStreamKeys madhe mark karo — future seeks turant block hotat
+					// Tolerate transient network blips; only cancel after 3 consecutive errors
+					// and do NOT poison deadStreamKeys on network errors.
+					if consecutiveNetErrs >= 3 {
+						cancel()
+						return
+					}
+					continue
+				}
+				consecutiveNetErrs = 0
+				if !active {
+					log.Info("killing stream — heartbeat inactive (replaced by newer stream)",
+						zap.String("user_id", userID),
+					)
 					deadStreamKeys.Store(streamKey, struct{}{})
 					go func(sk string) {
 						time.Sleep(10 * time.Minute)
@@ -138,6 +170,7 @@ func checkStreamActive(client *http.Client, checkURL, userID, streamKey string) 
 func handleWorkerStream(c *gin.Context) {
 	w := c.Writer
 	r := c.Request
+	setCORSHeaders(c)
 
 	// 1. Token verify — सगळी info token मध्येच आहे
 	verified, err := workertoken.Verify(c.Param("workerToken"))
@@ -167,15 +200,12 @@ func handleWorkerStream(c *gin.Context) {
 		return
 	}
 
-	// 2c. Sec-Fetch-Dest check — browser always sends this header for media requests.
-	// curl/wget/IDM/aria2 do NOT send Sec-Fetch-Dest at all (empty string).
-	// We block empty Sec-Fetch-Dest (download tools) but allow HEAD (no Sec-Fetch).
-	// Allowed values: "video", "audio", "empty" (fetch API), "image"
+	// 2c. Sec-Fetch-Dest check — allow browsers/WebViews/Safari that omit Sec-Fetch-Dest (""),
+	// while still blocking direct navigation ("document", "iframe", "object", etc.).
 	secFetchDest := r.Header.Get("Sec-Fetch-Dest")
-	if r.Method != http.MethodHead {
+	if r.Method != http.MethodHead && secFetchDest != "" {
 		allowedDest := map[string]bool{"video": true, "audio": true, "empty": true, "image": true}
 		if !allowedDest[secFetchDest] {
-			// secFetchDest is "" (curl/wget) or "document" or other unknown value
 			http.Error(w, "Direct stream access is not allowed.", http.StatusForbidden)
 			return
 		}

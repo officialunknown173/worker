@@ -27,14 +27,22 @@ type entry struct {
 // Pool manages a cache of gotgproto clients keyed by bot token.
 // Main server वरून येणाऱ्या token मध्ये bot credentials असतात —
 // त्याच credentials वापरून client बनवतो/reuse करतो.
+type inflightCall struct {
+	done   chan struct{}
+	client *gotgproto.Client
+	err    error
+}
+
 type Pool struct {
-	mu      sync.Mutex
-	clients map[clientKey]*entry
-	log     *zap.Logger
+	mu       sync.Mutex
+	clients  map[clientKey]*entry
+	inflight map[clientKey]*inflightCall
+	log      *zap.Logger
 }
 
 var Default = &Pool{
-	clients: make(map[clientKey]*entry),
+	clients:  make(map[clientKey]*entry),
+	inflight: make(map[clientKey]*inflightCall),
 }
 
 // Init starts the background cleanup goroutine.
@@ -57,24 +65,36 @@ func (p *Pool) Get(apiID int32, apiHash, botToken string) (*gotgproto.Client, er
 		p.mu.Unlock()
 		return e.client, nil
 	}
+	// Singleflight: if another goroutine is already connecting this bot, wait for it
+	// instead of opening the same SQLite session file concurrently (fixes SQLITE_BUSY / 503).
+	if call, ok := p.inflight[key]; ok {
+		p.mu.Unlock()
+		<-call.done
+		return call.client, call.err
+	}
+	call := &inflightCall{done: make(chan struct{})}
+	p.inflight[key] = call
 	p.mu.Unlock()
 
-	// Client बनवतो — lock बाहेर (slow operation)
 	client, err := p.start(apiID, apiHash, botToken)
 	if err != nil {
-		return nil, fmt.Errorf("botpool.start: %w", err)
+		err = fmt.Errorf("botpool.start: %w", err)
 	}
 
 	p.mu.Lock()
-	// Double-check — दुसऱ्या goroutine ने आधीच add केलं असेल तर
-	if e, ok := p.clients[key]; ok {
-		p.mu.Unlock()
-		return e.client, nil
+	delete(p.inflight, key)
+	if err == nil {
+		p.clients[key] = &entry{client: client, lastUsed: time.Now()}
 	}
-	p.clients[key] = &entry{client: client, lastUsed: time.Now()}
+	call.client = client
+	call.err = err
+	close(call.done)
 	p.mu.Unlock()
 
-	if p.log != nil {
+	if err != nil {
+		return nil, err
+	}
+	if p.log != nil && client.Self != nil {
 		p.log.Sugar().Infof("Bot @%s connected", client.Self.Username)
 	}
 	return client, nil
