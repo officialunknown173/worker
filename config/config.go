@@ -40,6 +40,7 @@ func Load() {
 }
 
 func validate() {
+	C.StreamSecret = strings.TrimSpace(C.StreamSecret)
 	C.MainServerURL = strings.TrimRight(strings.TrimSpace(C.MainServerURL), "/")
 	if C.StreamConcurrency <= 0 {
 		C.StreamConcurrency = 5

@@ -73,7 +73,7 @@ func setCORSHeaders(c *gin.Context) {
 	}
 	c.Header("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
 	c.Header("Access-Control-Allow-Headers", "Range, Origin, Accept")
-	c.Header("Access-Control-Expose-Headers", "Content-Range, Content-Length, Accept-Ranges")
+	c.Header("Access-Control-Expose-Headers", "Content-Range, Content-Length, Accept-Ranges, X-Worker-Error")
 }
 
 func handleWorkerStreamOptions(c *gin.Context) {
@@ -175,12 +175,16 @@ func handleWorkerStream(c *gin.Context) {
 	// 1. Token verify — सगळी info token मध्येच आहे
 	verified, err := workertoken.Verify(c.Param("workerToken"))
 	if err != nil {
+		log.Warn("worker token verify failed — check STREAM_SECRET match with main server", zap.Error(err))
 		switch err {
 		case workertoken.ErrTokenExpired:
+			c.Header("X-Worker-Error", "worker token expired")
 			http.Error(w, "worker stream token expired", http.StatusForbidden)
 		case workertoken.ErrWrongType:
+			c.Header("X-Worker-Error", "invalid token type")
 			http.Error(w, "invalid token type for worker endpoint", http.StatusForbidden)
 		default:
+			c.Header("X-Worker-Error", "invalid worker token (STREAM_SECRET mismatch)")
 			http.Error(w, "invalid worker stream token", http.StatusForbidden)
 		}
 		return
