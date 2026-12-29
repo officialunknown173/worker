@@ -3,25 +3,32 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
-	"github.com/gin-gonic/gin"
-	"github.com/gotd/td/tg"
-	range_parser "github.com/quantumsheep/range-parser"
 	"github.com/apm1432/worker/botpool"
 	"github.com/apm1432/worker/config"
 	"github.com/apm1432/worker/stream"
 	workertoken "github.com/apm1432/worker/token"
+	"github.com/gin-gonic/gin"
+	"github.com/gotd/td/tg"
+	range_parser "github.com/quantumsheep/range-parser"
 	"go.uber.org/zap"
 )
+
+const workerVersion = "v4"
 
 var log *zap.Logger
 
@@ -30,10 +37,68 @@ var log *zap.Logger
 // 10 minute nantar auto-cleanup.
 var deadStreamKeys sync.Map // streamKey (string) → struct{}
 
+// Overridable hooks for mock-data end-to-end tests.
+var (
+	getBotClientFn  = botpool.Get
+	newStreamPipeFn = stream.NewStreamPipe
+)
+
+// ── Worker Diagnostics State (in-memory ring buffer) ──────────────────────────
+
+type workerErrorEntry struct {
+	Time  string `json:"time"`
+	Stage string `json:"stage"`
+	Error string `json:"error"`
+}
+
+var diagState struct {
+	mu                sync.RWMutex
+	lastStreamError   string
+	lastStreamErrorAt time.Time
+	lastStreamOKAt    time.Time
+	recentErrors      []workerErrorEntry
+}
+
+func recordWorkerError(stage, msg string) {
+	if msg == "" {
+		return
+	}
+	now := time.Now().UTC()
+	diagState.mu.Lock()
+	diagState.lastStreamError = fmt.Sprintf("[%s] %s", stage, msg)
+	diagState.lastStreamErrorAt = now
+	diagState.recentErrors = append(diagState.recentErrors, workerErrorEntry{
+		Time:  now.Format(time.RFC3339),
+		Stage: stage,
+		Error: msg,
+	})
+	if len(diagState.recentErrors) > 10 {
+		diagState.recentErrors = diagState.recentErrors[len(diagState.recentErrors)-10:]
+	}
+	diagState.mu.Unlock()
+}
+
+func recordWorkerSuccess() {
+	diagState.mu.Lock()
+	diagState.lastStreamOKAt = time.Now().UTC()
+	diagState.mu.Unlock()
+}
+
+func secretFingerprint(secret string) string {
+	s := strings.TrimSpace(secret)
+	if s == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:4]) // 8 hex chars — safe non-reversible fingerprint
+}
+
 func setupRoutes(r *gin.Engine, l *zap.Logger) {
 	log = l.Named("handler")
 	r.GET("/", handleRoot)
 	r.GET("/ping", handlePing)
+	r.GET("/diag", handleDiag)
+	r.POST("/diag", handleDiag)
 	r.GET("/worker-stream/:workerToken", handleWorkerStream)
 	r.HEAD("/worker-stream/:workerToken", handleWorkerStream)
 	r.OPTIONS("/worker-stream/:workerToken", handleWorkerStreamOptions)
@@ -49,20 +114,86 @@ func handlePing(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
 		"ok":          true,
 		"mode":        "worker",
+		"version":     workerVersion,
 		"time":        time.Now().UTC().Format(time.RFC3339),
 		"cached_bots": botpool.Count(),
 	})
 }
 
-// startStreamHeartbeat launches a goroutine that polls main server every 5s.
-// जर 2 consecutive checks fail झाले (key mismatch किंवा network error) तर
-// cancel() call होतो → stream pipe बंद होतो → Telegram connection सुटतो.
-//
-// Parameters:
-//   - ctx        : stream चा context (cancel झाला की goroutine थांबतो)
-//   - cancel     : stream cancel करायचा function
-//   - userID     : user चा hex ID (main server ला query करायला)
-//   - streamKey  : या stream साठी issue केलेली unique key
+// GET/POST /diag — main server admin panel diagnostic probe.
+// Checks STREAM_SECRET match (constant-time), optional encrypted test_token decryption,
+// and reports recent stream errors so the Admin Panel can display exact causes.
+func handleDiag(c *gin.Context) {
+	providedSecret := strings.TrimSpace(c.GetHeader("X-Worker-Secret"))
+	expectedSecret := strings.TrimSpace(config.C.StreamSecret)
+	secretMatch := expectedSecret != "" &&
+		subtle.ConstantTimeCompare([]byte(providedSecret), []byte(expectedSecret)) == 1
+
+	var testToken string
+	if c.Request.Method == http.MethodPost {
+		var body struct {
+			TestToken string `json:"test_token"`
+		}
+		if err := c.ShouldBindJSON(&body); err == nil {
+			testToken = strings.TrimSpace(body.TestToken)
+		}
+	}
+	if testToken == "" {
+		testToken = strings.TrimSpace(c.Query("test_token"))
+	}
+
+	tokenChecked := false
+	tokenOK := false
+	tokenErr := ""
+	if testToken != "" {
+		tokenChecked = true
+		if _, err := workertoken.Verify(testToken); err != nil {
+			tokenOK = false
+			tokenErr = err.Error()
+		} else {
+			tokenOK = true
+		}
+	}
+
+	diagState.mu.RLock()
+	lastErr := diagState.lastStreamError
+	lastErrAt := ""
+	if !diagState.lastStreamErrorAt.IsZero() {
+		lastErrAt = diagState.lastStreamErrorAt.Format(time.RFC3339)
+	}
+	lastOKAt := ""
+	if !diagState.lastStreamOKAt.IsZero() {
+		lastOKAt = diagState.lastStreamOKAt.Format(time.RFC3339)
+	}
+	var recent []workerErrorEntry
+	if secretMatch && len(diagState.recentErrors) > 0 {
+		recent = make([]workerErrorEntry, len(diagState.recentErrors))
+		copy(recent, diagState.recentErrors)
+	}
+	diagState.mu.RUnlock()
+
+	resp := gin.H{
+		"ok":                   true,
+		"mode":                 "worker",
+		"version":              workerVersion,
+		"secret_match":         secretMatch,
+		"secret_fingerprint":   secretFingerprint(expectedSecret),
+		"token_checked":        tokenChecked,
+		"token_decrypt_ok":     tokenOK,
+		"token_error":          tokenErr,
+		"cached_bots":          botpool.Count(),
+		"uptime_sec":           int64(time.Since(startTime).Seconds()),
+		"last_stream_error":    lastErr,
+		"last_stream_error_at": lastErrAt,
+		"last_stream_ok_at":    lastOKAt,
+	}
+	if secretMatch {
+		resp["main_server_url"] = config.C.MainServerURL
+		resp["recent_errors"] = recent
+	}
+	c.JSON(http.StatusOK, resp)
+}
+
 func setCORSHeaders(c *gin.Context) {
 	origin := c.GetHeader("Origin")
 	if origin != "" {
@@ -107,6 +238,7 @@ func startStreamHeartbeat(ctx context.Context, cancel context.CancelFunc, userID
 					// Tolerate transient network blips; only cancel after 3 consecutive errors
 					// and do NOT poison deadStreamKeys on network errors.
 					if consecutiveNetErrs >= 3 {
+						recordWorkerError("heartbeat", fmt.Sprintf("stream-check failed 3x: %v (check MAIN_SERVER_URL & STREAM_SECRET)", err))
 						cancel()
 						return
 					}
@@ -178,12 +310,15 @@ func handleWorkerStream(c *gin.Context) {
 		log.Warn("worker token verify failed — check STREAM_SECRET match with main server", zap.Error(err))
 		switch err {
 		case workertoken.ErrTokenExpired:
+			recordWorkerError("token", "worker stream token expired")
 			c.Header("X-Worker-Error", "worker token expired")
 			http.Error(w, "worker stream token expired", http.StatusForbidden)
 		case workertoken.ErrWrongType:
-			c.Header("X-Worker-Error", "invalid token type")
+			recordWorkerError("token", "invalid token type (empty BotToken)")
+			c.Header("X-Worker-Error", "invalid token type (empty BotToken)")
 			http.Error(w, "invalid token type for worker endpoint", http.StatusForbidden)
 		default:
+			recordWorkerError("token", "STREAM_SECRET mismatch — cannot decrypt worker token")
 			c.Header("X-Worker-Error", "invalid worker token (STREAM_SECRET mismatch)")
 			http.Error(w, "invalid worker stream token", http.StatusForbidden)
 		}
@@ -192,6 +327,7 @@ func handleWorkerStream(c *gin.Context) {
 
 	// 2. Direct browser navigation block
 	if r.Header.Get("Sec-Fetch-Dest") == "document" {
+		c.Header("X-Worker-Error", "direct navigation blocked (Sec-Fetch-Dest=document)")
 		http.Error(w, "Direct stream access is not allowed.", http.StatusForbidden)
 		return
 	}
@@ -200,6 +336,8 @@ func handleWorkerStream(c *gin.Context) {
 	// curl/wget/IDM without Range = full-file single-request download → block.
 	// HEAD requests (metadata probe) are allowed without Range.
 	if r.Header.Get("Range") == "" && r.Method != http.MethodHead {
+		recordWorkerError("range", "missing Range header on GET request")
+		c.Header("X-Worker-Error", "Range header required for streaming")
 		http.Error(w, "Range header required for streaming.", http.StatusBadRequest)
 		return
 	}
@@ -210,17 +348,19 @@ func handleWorkerStream(c *gin.Context) {
 	if r.Method != http.MethodHead && secFetchDest != "" {
 		allowedDest := map[string]bool{"video": true, "audio": true, "empty": true, "image": true}
 		if !allowedDest[secFetchDest] {
+			recordWorkerError("headers", "blocked Sec-Fetch-Dest="+secFetchDest)
+			c.Header("X-Worker-Error", "blocked Sec-Fetch-Dest="+secFetchDest)
 			http.Error(w, "Direct stream access is not allowed.", http.StatusForbidden)
 			return
 		}
 	}
 
-	// 2c. Dead stream check — heartbeat ne invalid mark kela ka?
+	// 2d. Dead stream check — heartbeat ne invalid mark kela ka?
 	if _, isDead := deadStreamKeys.Load(verified.StreamKey); isDead {
+		c.Header("X-Worker-Error", "stream session replaced by newer tab")
 		http.Error(w, "Stream session replaced. Please reload the player.", http.StatusGone)
 		return
 	}
-
 
 	// 3. Cancellable context — heartbeat goroutine याच ctx ला cancel करतो
 	// जेणेकरून user ने नवीन stream सुरू केल्यावर हा stream instant बंद होईल.
@@ -228,22 +368,24 @@ func handleWorkerStream(c *gin.Context) {
 	defer streamCancel()
 
 	// 4. Heartbeat goroutine — दर 5s ला main server ला check करतो.
-	// StreamKey valid नसेल (user ने नवीन stream सुरू केला) तर
-	// 2 consecutive failures नंतर streamCancel() call होतो.
-	if verified.StreamKey != "" && config.C.MainServerURL != "" {
+	if verified.StreamKey != "" && config.C.MainServerURL != "" && r.Method != http.MethodHead {
 		startStreamHeartbeat(streamCtx, streamCancel, verified.UserID, verified.StreamKey)
 	}
 
 	// 5. Bot client — token मधील credentials वापरून (pool मधून cached/new)
-	botClient, err := botpool.Get(verified.ApiID, verified.ApiHash, verified.BotToken)
+	botClient, err := getBotClientFn(verified.ApiID, verified.ApiHash, verified.BotToken)
 	if err != nil {
 		log.Error("bot client unavailable", zap.Error(err))
+		recordWorkerError("botpool", "Telegram bot client failed: "+err.Error())
+		c.Header("X-Worker-Error", "bot client unavailable: "+err.Error())
 		http.Error(w, "bot client unavailable: "+err.Error(), http.StatusServiceUnavailable)
 		return
 	}
 
-	log.Sugar().Debugf("worker-stream: msg=%d chan=%d bot=@%s",
-		verified.MessageID, verified.ChannelID, botClient.Self.Username)
+	if botClient != nil && botClient.Self != nil {
+		log.Sugar().Debugf("worker-stream: msg=%d chan=%d bot=@%s",
+			verified.MessageID, verified.ChannelID, botClient.Self.Username)
+	}
 
 	// 6. File location — token मधूनच build करतो (Telegram query नाही!)
 	location, isPhoto := buildLocation(verified)
@@ -253,6 +395,8 @@ func handleWorkerStream(c *gin.Context) {
 		data, err := downloadPhoto(c, botClient.API(), location)
 		if err != nil {
 			log.Error("photo download failed", zap.Error(err))
+			recordWorkerError("photo", err.Error())
+			c.Header("X-Worker-Error", "photo download failed: "+err.Error())
 			http.Error(w, "failed to load photo: "+err.Error(), http.StatusInternalServerError)
 			return
 		}
@@ -262,6 +406,7 @@ func handleWorkerStream(c *gin.Context) {
 		if r.Method != "HEAD" {
 			c.Data(http.StatusOK, verified.MimeType, data)
 		}
+		recordWorkerSuccess()
 		return
 	}
 
@@ -270,10 +415,7 @@ func handleWorkerStream(c *gin.Context) {
 	var start, end int64
 	rangeHeader := r.Header.Get("Range")
 
-	mimeType := verified.MimeType
-	if mimeType == "" {
-		mimeType = "application/octet-stream"
-	}
+	mimeType := normalizeWorkerMime(verified.MimeType, verified.FileName)
 
 	if rangeHeader == "" {
 		if r.Method == http.MethodHead {
@@ -284,19 +426,60 @@ func handleWorkerStream(c *gin.Context) {
 			w.WriteHeader(http.StatusOK)
 			return
 		}
-		// Should not reach here (blocked above), but guard anyway.
+		c.Header("X-Worker-Error", "Range header required for streaming")
 		http.Error(w, "Range header required for streaming.", http.StatusBadRequest)
 		return
 	}
 
 	ranges, err := range_parser.Parse(verified.FileSize, rangeHeader)
 	if err != nil {
+		recordWorkerError("range", "invalid range "+rangeHeader+": "+err.Error())
+		c.Header("X-Worker-Error", "invalid Range header: "+err.Error())
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 	start = ranges[0].Start
 	end = ranges[0].End
 	contentLength := end - start + 1
+
+	if r.Method == http.MethodHead {
+		c.Header("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, verified.FileSize))
+		c.Header("Content-Type", mimeType)
+		c.Header("Content-Length", strconv.FormatInt(contentLength, 10))
+		setContentDisposition(c, verified.FileName)
+		setAntiDownloadHeaders(c)
+		w.WriteHeader(http.StatusPartialContent)
+		return
+	}
+
+	// 9. Pipe: Telegram → Browser — create pipe AND read first chunk BEFORE writing 206,
+	// so Telegram errors (e.g. FILE_REFERENCE_EXPIRED, FILE_MIGRATE, timeout) return a proper
+	// HTTP 502 + X-Worker-Error header instead of a silent empty 206 body.
+	pipe, err := newStreamPipeFn(streamCtx, botClient, location, start, end, log)
+	if err != nil {
+		log.Error("stream pipe create failed", zap.Error(err))
+		recordWorkerError("pipe", "stream pipe create failed: "+err.Error())
+		c.Header("X-Worker-Error", "stream pipe failed: "+err.Error())
+		http.Error(w, "stream pipe failed: "+err.Error(), http.StatusBadGateway)
+		return
+	}
+	defer pipe.Close()
+
+	firstBufSize := int64(64 * 1024)
+	if contentLength < firstBufSize {
+		firstBufSize = contentLength
+	}
+	firstBuf := make([]byte, firstBufSize)
+	firstN, firstErr := pipe.Read(firstBuf)
+	if firstN == 0 && firstErr != nil {
+		if !isClientDisconnect(firstErr) {
+			log.Error("telegram initial chunk fetch failed", zap.Error(firstErr))
+			recordWorkerError("telegram", "initial chunk fetch failed: "+firstErr.Error())
+			c.Header("X-Worker-Error", "telegram stream failed: "+firstErr.Error())
+			http.Error(w, "telegram stream failed: "+firstErr.Error(), http.StatusBadGateway)
+		}
+		return
+	}
 
 	c.Header("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, verified.FileSize))
 	c.Header("Content-Type", mimeType)
@@ -305,23 +488,53 @@ func handleWorkerStream(c *gin.Context) {
 	setAntiDownloadHeaders(c)
 	log.Debug("range request", zap.Int64("start", start), zap.Int64("end", end))
 	w.WriteHeader(http.StatusPartialContent)
+	recordWorkerSuccess()
 
-	if r.Method == http.MethodHead {
-		return
-	}
-
-	// 9. Pipe: Telegram → Browser — streamCtx वापरतो (heartbeat cancel करू शकतो)
-	pipe, err := stream.NewStreamPipe(streamCtx, botClient, location, start, end, log)
-	if err != nil {
-		log.Error("stream pipe create failed", zap.Error(err))
-		return
-	}
-	defer pipe.Close()
-
-	if _, err := io.CopyN(w, pipe, contentLength); err != nil {
+	if _, err := w.Write(firstBuf[:firstN]); err != nil {
 		if !isClientDisconnect(err) {
-			log.Error("stream copy error", zap.Error(err))
+			log.Error("stream initial write error", zap.Error(err))
 		}
+		return
+	}
+	remaining := contentLength - int64(firstN)
+	if remaining > 0 && firstErr == nil {
+		if _, err := io.CopyN(w, pipe, remaining); err != nil {
+			if !isClientDisconnect(err) {
+				log.Error("stream copy error", zap.Error(err))
+				recordWorkerError("stream", "stream interrupted: "+err.Error())
+			}
+		}
+	}
+}
+
+// normalizeWorkerMime matches main server's normalizeWatchMime so browsers play
+// MKV/AVI/MOV/octet-stream lecture videos directly via <video>.
+func normalizeWorkerMime(mime, fileName string) string {
+	switch strings.ToLower(strings.TrimSpace(mime)) {
+	case "video/x-matroska", "video/mkv", "video/x-msvideo", "video/avi", "video/quicktime":
+		return "video/mp4"
+	case "video/mp4", "video/webm", "video/ogg":
+		return mime
+	case "", "application/octet-stream":
+		switch strings.ToLower(filepath.Ext(fileName)) {
+		case ".webm":
+			return "video/webm"
+		case ".mp4", ".m4v", ".mkv", ".avi", ".mov", ".wmv", ".flv", ".3gp":
+			return "video/mp4"
+		case ".mp3":
+			return "audio/mpeg"
+		case ".pdf":
+			return "application/pdf"
+		}
+		if mime == "" {
+			return "application/octet-stream"
+		}
+		return mime
+	default:
+		if strings.HasPrefix(strings.ToLower(mime), "video/") {
+			return "video/mp4"
+		}
+		return mime
 	}
 }
 
@@ -426,9 +639,6 @@ func setAntiDownloadHeaders(c *gin.Context) {
 	c.Header("X-Content-Type-Options", "nosniff")
 }
 
-// normalizeIP — IPv4-mapped IPv6 normalize करतो.
-// "::ffff:49.36.46.209" → "49.36.46.209"
-// Token generate वेळी IPv6 होता, request IPv4 — same user, same device.
 func normalizeIP(ip string) string {
 	parsed := net.ParseIP(ip)
 	if parsed == nil {
@@ -446,12 +656,8 @@ func isClientDisconnect(err error) bool {
 	}
 	s := err.Error()
 	for _, sub := range []string{"connection was aborted", "connection reset by peer", "broken pipe", "forcibly closed", "context canceled"} {
-		if len(s) >= len(sub) {
-			for i := 0; i <= len(s)-len(sub); i++ {
-				if s[i:i+len(sub)] == sub {
-					return true
-				}
-			}
+		if strings.Contains(s, sub) {
+			return true
 		}
 	}
 	return false
